@@ -2,15 +2,14 @@
 import os
 import sqlite3
 import requests
+from contextlib import closing
 from flask import Flask, request
 
 app = Flask(__name__)
 
-TOKEN = os.environ.get("BOT_TOKEN")
-ADMIN_ID = os.environ.get("ADMIN_ID")
+TOKEN = os.environ.get("BOT_TOKEN", "")
+ADMIN_ID = os.environ.get("ADMIN_ID", "")
 API = f"https://api.telegram.org/bot{TOKEN}"
-
-# Render Free Plan: temporary database
 DB_PATH = "/tmp/lucky_draw.db"
 
 
@@ -19,7 +18,7 @@ def db():
 
 
 def init_db():
-    with db() as conn:
+    with closing(db()) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS picks (
                 number INTEGER PRIMARY KEY,
@@ -33,18 +32,14 @@ def init_db():
                 number INTEGER PRIMARY KEY
             )
         """)
+        conn.commit()
 
 
 def send(chat_id, text, keyboard=None):
     payload = {"chat_id": chat_id, "text": text}
     if keyboard:
         payload["reply_markup"] = keyboard
-
-    requests.post(
-        API + "/sendMessage",
-        json=payload,
-        timeout=15
-    )
+    requests.post(API + "/sendMessage", json=payload, timeout=15)
 
 
 def answer(callback_id, text, alert=False):
@@ -59,18 +54,19 @@ def answer(callback_id, text, alert=False):
     )
 
 
+def is_admin(user_id):
+    return ADMIN_ID and str(user_id) == str(ADMIN_ID)
+
+
 def make_keyboard():
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT number FROM picks"
-        ).fetchall()
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT number FROM picks").fetchall()
 
     taken = {row[0] for row in rows}
     keyboard = []
 
     for i in range(1, 51, 5):
         row = []
-
         for n in range(i, min(i + 5, 51)):
             if n in taken:
                 row.append({
@@ -82,14 +78,13 @@ def make_keyboard():
                     "text": f"🎁 {n}",
                     "callback_data": f"pick_{n}"
                 })
-
         keyboard.append(row)
 
     return {"inline_keyboard": keyboard}
 
 
 def set_winning_numbers(numbers):
-    with db() as conn:
+    with closing(db()) as conn:
         count = conn.execute(
             "SELECT COUNT(*) FROM picks"
         ).fetchone()[0]
@@ -98,11 +93,11 @@ def set_winning_numbers(numbers):
             return False
 
         conn.execute("DELETE FROM wins")
-
         conn.executemany(
             "INSERT INTO wins(number) VALUES(?)",
             [(n,) for n in numbers]
         )
+        conn.commit()
 
     return True
 
@@ -115,7 +110,6 @@ def home():
 @app.route("/webhook", methods=["POST"])
 def webhook():
     data = request.get_json(silent=True) or {}
-
     message = data.get("message")
 
     if message:
@@ -123,20 +117,38 @@ def webhook():
         text = message.get("text", "").strip()
         user_id = message["from"]["id"]
 
+        # Show Telegram ID
         if text == "/id":
             send(chat_id, f"Your Telegram ID: {user_id}")
             return "OK"
 
+        # Admin commands
+        if text == "/reset":
+            if not is_admin(user_id):
+                send(chat_id, "⛔ Admin only!")
+                return "OK"
+
+            with closing(db()) as conn:
+                conn.execute("DELETE FROM picks")
+                conn.execute("DELETE FROM wins")
+                conn.commit()
+
+            send(
+                chat_id,
+                "♻️ DRAW RESET SUCCESSFUL! 🎄\n\n"
+                "All selected numbers and winning numbers have been cleared.\n\n"
+                "Now set new winning numbers using /setwins."
+            )
+            return "OK"
+
         if text.startswith("/setwins"):
-            if not ADMIN_ID or str(user_id) != ADMIN_ID:
+            if not is_admin(user_id):
                 send(chat_id, "⛔ Admin only!")
                 return "OK"
 
             try:
                 raw = text.split(maxsplit=1)[1]
-                numbers = [
-                    int(x.strip()) for x in raw.split(",")
-                ]
+                numbers = [int(x.strip()) for x in raw.split(",")]
 
                 if len(numbers) != 10:
                     raise ValueError()
@@ -148,16 +160,13 @@ def webhook():
                     raise ValueError()
 
                 if not set_winning_numbers(numbers):
-                    send(
-                        chat_id,
-                        "⚠️ Draw already started. Cannot change winners!"
-                    )
+                    send(chat_id, "⚠️ Draw already started. Use /reset first.")
                     return "OK"
 
                 send(
                     chat_id,
                     "🎄 10 Winning Numbers Saved Successfully! 🎁\n\n"
-                    "🔒 Only Admin can see the winning numbers.\n"
+                    "🔒 Winning numbers are hidden from players.\n"
                     "✨ Players can now use /start"
                 )
 
@@ -171,8 +180,52 @@ def webhook():
 
             return "OK"
 
+        if text == "/winners":
+            if not is_admin(user_id):
+                send(chat_id, "⛔ Admin only!")
+                return "OK"
+
+            with closing(db()) as conn:
+                rows = conn.execute(
+                    "SELECT number FROM wins ORDER BY number"
+                ).fetchall()
+
+            if not rows:
+                send(chat_id, "No winning numbers set yet.")
+            else:
+                nums = ", ".join(str(r[0]) for r in rows)
+                send(chat_id, f"🔒 ADMIN ONLY - Winning Numbers:\n\n🎁 {nums}")
+
+            return "OK"
+
+        if text == "/status":
+            if not is_admin(user_id):
+                send(chat_id, "⛔ Admin only!")
+                return "OK"
+
+            with closing(db()) as conn:
+                picked = conn.execute(
+                    "SELECT COUNT(*) FROM picks"
+                ).fetchone()[0]
+                winners = conn.execute(
+                    "SELECT COUNT(*) FROM wins"
+                ).fetchone()[0]
+                win_count = conn.execute(
+                    "SELECT COUNT(*) FROM picks WHERE winner=1"
+                ).fetchone()[0]
+
+            send(
+                chat_id,
+                "📊 DRAW STATUS 🎄\n\n"
+                f"🎁 Winning numbers set: {winners}/10\n"
+                f"🔒 Numbers selected: {picked}/50\n"
+                f"🏆 Winners so far: {win_count}\n"
+                f"🎄 Numbers remaining: {50-picked}"
+            )
+            return "OK"
+
         if text == "/start":
-            with db() as conn:
+            with closing(db()) as conn:
                 count = conn.execute(
                     "SELECT COUNT(*) FROM wins"
                 ).fetchone()[0]
@@ -195,7 +248,6 @@ def webhook():
                 "✨ GOOD LUCK! ✨",
                 make_keyboard()
             )
-
             return "OK"
 
     callback = data.get("callback_query")
@@ -205,16 +257,11 @@ def webhook():
         choice = callback.get("data", "")
         user = callback["from"]
         user_id = user["id"]
-
         chat_id = callback["message"]["chat"]["id"]
         message_id = callback["message"]["message_id"]
 
         if choice.startswith("taken_"):
-            answer(
-                callback_id,
-                "🔒 Sorry! This number is already taken!",
-                True
-            )
+            answer(callback_id, "🔒 This number is already taken!", True)
             return "OK"
 
         if not choice.startswith("pick_"):
@@ -223,27 +270,24 @@ def webhook():
 
         try:
             number = int(choice.replace("pick_", ""))
-
             if number < 1 or number > 50:
                 raise ValueError()
-
         except ValueError:
             answer(callback_id, "Invalid number!", True)
             return "OK"
 
         username = user.get("username")
-
-        if username:
-            display_name = "@" + username
-        else:
-            display_name = user.get("first_name", "Player")
+        display_name = (
+            "@" + username if username
+            else user.get("first_name", "Player")
+        )
 
         try:
-            with db() as conn:
+            with closing(db()) as conn:
                 conn.execute("BEGIN IMMEDIATE")
 
                 existing = conn.execute(
-                    "SELECT number FROM picks WHERE user_id = ?",
+                    "SELECT number FROM picks WHERE user_id=?",
                     (user_id,)
                 ).fetchone()
 
@@ -256,7 +300,7 @@ def webhook():
                     return "OK"
 
                 winning = conn.execute(
-                    "SELECT number FROM wins WHERE number = ?",
+                    "SELECT number FROM wins WHERE number=?",
                     (number,)
                 ).fetchone()
 
@@ -266,23 +310,14 @@ def webhook():
                     (number, user_id, username, winner)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (
-                        number,
-                        user_id,
-                        display_name,
-                        1 if winning else 0
-                    )
+                    (number, user_id, display_name, 1 if winning else 0)
                 )
+                conn.commit()
 
         except sqlite3.IntegrityError:
-            answer(
-                callback_id,
-                "🔒 This number is already taken!",
-                True
-            )
+            answer(callback_id, "🔒 This number is already taken!", True)
             return "OK"
 
-        # Update the selected number board
         try:
             requests.post(
                 API + "/editMessageReplyMarkup",
@@ -297,12 +332,7 @@ def webhook():
             pass
 
         if winning:
-            answer(
-                callback_id,
-                "🎉 CONGRATULATIONS! YOU WIN!",
-                True
-            )
-
+            answer(callback_id, "🎉 CONGRATULATIONS! YOU WIN!", True)
             send(
                 chat_id,
                 "🎄🎉🏆 CONGRATULATIONS! 🏆🎉🎄\n\n"
@@ -311,14 +341,8 @@ def webhook():
                 "✨ ကံထူးပါသည်! ✨\n\n"
                 "🎅 MERRY CHRISTMAS! 🎄"
             )
-
         else:
-            answer(
-                callback_id,
-                "💣 BOOM! Better luck next time!",
-                True
-            )
-
+            answer(callback_id, "💣 BOOM! Better luck next time!", True)
             send(
                 chat_id,
                 "💣🎄 BOOM! 🎄💣\n\n"
