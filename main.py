@@ -348,7 +348,7 @@ def webhook():
                 "💣🎄 BOOM! 🎄💣\n\n"
                 f"👤 {display_name}\n"
                 f"🎁 Selected Number: {number}\n\n"
-                "🥺 ကံမထူးပါပေါ့!\n\n"
+                "🥺 ကံမထူးပါ!\n\n"
                 "🎅 နောက်တစ်ကြိမ် ကံစမ်းကြည့်ပါ။"
             )
 
